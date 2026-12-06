@@ -1,3 +1,9 @@
+> **Superseded (2026-12-06):** the multiple-choice review described below has been removed. The
+> review is now self-assessed: the student sees the word and its definition, then rates their
+> recall (`POST /cards/:id/review { quality: 5 | 4 | 2 | 0 }`). `GET /cards/:id/question`,
+> `POST /cards/:id/answer`, the time limits and `CARD_ANSWER_SECRET` are gone; older
+> `ReviewLog` rows still hold multiple-choice results. SM-2 scheduling (`applySm2`) is unchanged.
+
 # SM-2 vocabulary review — port from django-no-redis
 
 Implement the spaced-repetition vocabulary review on this server, matching the behaviour of

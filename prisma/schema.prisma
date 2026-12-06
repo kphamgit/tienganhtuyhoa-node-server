@@ -275,8 +275,9 @@ model CardReview {
   @@index([cardId])
 }
 
-// One answer in the vocabulary review (multiple choice), including practice
-// repeats of missed cards.
+// One answer in the vocabulary review: a self-rating ("self_rated"), or, in
+// older rows, a multiple-choice answer from the earlier review (including
+// practice repeats of missed cards).
 model ReviewLog {
   id               Int      @id @default(autoincrement())
   userId           Int      @map("user_id") // FK column → User.id
@@ -284,7 +285,7 @@ model ReviewLog {
   cardId           Int      @map("card_id") // FK column → Card.id
   card             Card     @relation(fields: [cardId], references: [id], onDelete: Cascade)
   answeredAt       DateTime @default(now()) @map("answered_at")
-  result           String   @db.VarChar(20) // "correct", "wrong", "dont_know" (I don't know) or "timeout" (timed out)
+  result           String   @db.VarChar(20) // "correct", "wrong", "dont_know" (I don't know), "timeout" (timed out) or "self_rated" (quality is the student's rating)
   chosenDefinition String   @default("") @map("chosen_definition") // the wrong option picked, if any
   latencyMs        Int      @map("latency_ms") // from showing the options to the answer (measured by the app)
   quality          Int      @db.SmallInt // SM-2 grade, 0..5

@@ -9,7 +9,6 @@ const router = Router();
 router.get('/due', CardController.due);
 router.get('/review-log', requireRole('admin'), CardController.reviewLog);
 router.post('/from-sense/:senseId/add-to-review', CardController.addSenseToReview);
-router.get('/:id/question', CardController.question);
-router.post('/:id/answer', CardController.answer);
+router.post('/:id/review', CardController.review);
 
 export default router;

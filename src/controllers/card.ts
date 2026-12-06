@@ -1,100 +1,11 @@
 import { Request, Response } from 'express';
-import crypto from 'node:crypto';
 import { prisma } from '../prisma.js';
-import {
-    ANSWER_TIME_LIMIT_MS,
-    FAST_ANSWER_MS,
-    applySm2,
-    gradeAnswer,
-    startOfReviewDay,
-} from '../spacedRepetition.js';
+import { applySm2, startOfReviewDay } from '../spacedRepetition.js';
 
-// The vocabulary review (spaced repetition): see src/spacedRepetition.ts for the
-// scheduling and grading, and docs/sm2-port.md for the design.
+// The vocabulary review (spaced repetition), self-assessed: the student sees a
+// due card's word and definition, then rates how well they recalled it (see
+// src/spacedRepetition.ts for the scheduling).
 
-// Signs the correct option's key. Without it no question can be built or
-// checked (a per-process fallback would grade every answer given before a
-// restart as wrong), so the endpoints that need it answer 503.
-const answerSecret = () => process.env['CARD_ANSWER_SECRET'] || null;
-const NO_SECRET = { message: "CARD_ANSWER_SECRET isn't set on the server." };
-
-interface Option {
-    key: string; // opaque: only the server can tell which key is the correct one
-    definition: string;
-}
-interface Question {
-    nonce: string;
-    options: Option[];
-}
-
-// A card that can supply a wrong answer.
-interface PoolCard {
-    text: string;
-    partOfSpeech: string;
-    definition: string;
-}
-
-// Cards that can supply a wrong answer, one per distinct definition. Cards
-// without a definition are left out.
-async function distractorPool(): Promise<PoolCard[]> {
-    const cards = await prisma.card.findMany({
-        where: { definition: { not: '' } },
-        select: { text: true, partOfSpeech: true, definition: true },
-        orderBy: { id: 'asc' },
-    });
-    const seen = new Set<string>();
-    return cards.filter((c) => !seen.has(c.definition) && seen.add(c.definition));
-}
-
-function shuffle<T>(items: T[]): T[] {
-    for (let i = items.length - 1; i > 0; i--) {
-        const j = crypto.randomInt(i + 1);
-        [items[i], items[j]] = [items[j]!, items[i]!];
-    }
-    return items;
-}
-
-// The key of a question's correct option: an HMAC of (user, card, nonce) with
-// the server secret, so it looks just as random as the wrong options' keys.
-// The client can't tell which option is right; only the server can check an answer.
-function correctOptionKey(secret: string, userId: number, cardId: number, nonce: string): string {
-    return crypto.createHmac('sha256', secret).update(`${userId}:${cardId}:${nonce}`).digest('hex').slice(0, 16);
-}
-
-// Compares in constant time, so the response time doesn't reveal how much of a key matched.
-function sameKey(a: string, b: string): boolean {
-    const x = Buffer.from(a);
-    const y = Buffer.from(b);
-    return x.length === y.length && crypto.timingSafeEqual(x, y);
-}
-
-// A multiple-choice question for a card: its own definition plus up to 3 wrong
-// ones, preferring the same part of speech (a noun's definition is easy to rule
-// out for a verb). Other cards for the same word are skipped, since another
-// sense of the word can read like a correct answer.
-function buildQuestion(
-    secret: string,
-    card: { id: number; text: string; definition: string; partOfSpeech: string },
-    userId: number,
-    pool: PoolCard[],
-): Question {
-    const word = card.text.trim().toLowerCase();
-    const candidates = shuffle(
-        pool.filter((c) => c.definition !== card.definition && c.text.trim().toLowerCase() !== word),
-    );
-    const samePos = candidates.filter((c) => c.partOfSpeech === card.partOfSpeech).map((c) => c.definition);
-    const otherPos = candidates.filter((c) => c.partOfSpeech !== card.partOfSpeech).map((c) => c.definition);
-    const distractors = [...samePos, ...otherPos].slice(0, 3);
-
-    const nonce = crypto.randomBytes(8).toString('hex');
-    const options: Option[] = [
-        { key: correctOptionKey(secret, userId, card.id, nonce), definition: card.definition },
-        ...distractors.map((definition) => ({ key: crypto.randomBytes(8).toString('hex'), definition })),
-    ];
-    return { nonce, options: shuffle(options) };
-}
-
-// A positive whole number from a route or query parameter, or null.
 function positiveInt(value: unknown): number | null {
     const n = Number(value);
     return typeof value === 'string' && Number.isInteger(n) && n > 0 ? n : null;
@@ -102,19 +13,17 @@ function positiveInt(value: unknown): number | null {
 
 const REVIEW_LOG_LIMIT = 500;
 
+// The self-rating buttons' SM-2 grades (POST /cards/:id/review).
+const SELF_RATING_QUALITIES = new Set([0, 2, 4, 5]);
+
 export default class CardController {
     // GET /cards/due — the student's due cards: only cards they added to their
-    // review (a CardReview exists) whose nextReviewAt is now or past (or unset).
-    // Each comes with a question (nonce + shuffled options) but, for the student,
-    // without its definition (the answer endpoint returns it). An admin may pass
-    // ?userId= to see another user's due cards, definitions included.
-    // Response: { dueCards, timeLimitMs, fastAnswerMs } (the client's countdown uses the limits).
+    // review (a CardReview exists) whose nextReviewAt is now or past (or unset),
+    // each with its definition (the student sees it, then rates their recall
+    // with POST /cards/:id/review). An admin may pass ?userId= to see another
+    // user's due cards.
+    // Response: { dueCards }.
     static async due(req: Request, res: Response): Promise<void> {
-        const secret = answerSecret();
-        if (!secret) {
-            res.status(503).send(NO_SECRET);
-            return;
-        }
         let userId = req.user!.id;
         if (req.query['userId'] !== undefined) {
             if (req.user!.role !== 'admin') {
@@ -134,145 +43,79 @@ export default class CardController {
             include: { card: true },
             orderBy: { id: 'asc' },
         });
-        const pool = await distractorPool();
-        const includeDefinition = userId !== req.user!.id;
         const dueCards = reviews
-            // A card without a definition can't be quizzed; it stays due until one is added.
+            // A card without a definition can't be reviewed; it stays due until one is added.
             .filter((r) => r.card.definition)
             .map(({ card, easiness, interval, repetitions, nextReviewAt }) => ({
                 id: card.id,
                 text: card.text,
-                ...(includeDefinition && { definition: card.definition }),
+                definition: card.definition,
                 partOfSpeech: card.partOfSpeech,
-                ...buildQuestion(secret, card, req.user!.id, pool),
                 easiness,
                 interval,
                 repetitions,
                 nextReviewAt,
             }));
-        res.json({ dueCards, timeLimitMs: ANSWER_TIME_LIMIT_MS, fastAnswerMs: FAST_ANSWER_MS });
+        res.json({ dueCards });
     }
 
-    // GET /cards/:id/question — a fresh question (new nonce, wrong answers and
-    // order) for one card. Used when a missed card comes back in the same session.
-    static async question(req: Request, res: Response): Promise<void> {
-        const secret = answerSecret();
-        if (!secret) {
-            res.status(503).send(NO_SECRET);
-            return;
-        }
+    // POST /cards/:id/review { quality } — the student's own rating of how well
+    // they recalled the card, after seeing its definition: 5 "I know it very
+    // well", 4 "Knew it, but with difficulty", 2 "I vaguely remember it", 0 "I
+    // don't know it at all" (SELF_RATING_QUALITIES). Always graded with SM-2,
+    // due or not (below 4 is a lapse: the card comes back tomorrow), and logged
+    // as "self_rated" (no response time or time limits).
+    // Response: { quality, lapsed, intervalDays, nextReviewAt }.
+    static async review(req: Request, res: Response): Promise<void> {
         const id = positiveInt(req.params['id']);
         const card = id ? await prisma.card.findUnique({ where: { id } }) : null;
         if (!card) {
             res.status(404).send({ message: 'Card not found.' });
             return;
         }
-        res.json(buildQuestion(secret, card, req.user!.id, await distractorPool()));
-    }
-
-    // POST /cards/:id/answer { nonce, choice, latencyMs, chosenDefinition } — check
-    // and grade a multiple-choice answer. `choice` is an option key, "dont_know" or
-    // "timeout"; latencyMs is the time from the options appearing to the answer.
-    // chosenDefinition (the picked option's text) is only logged, for a wrong
-    // answer, so the admin can see which meaning was confused; grading never uses it.
-    //
-    // Only an answer to a DUE card is graded (SM-2). Grading moves the card to
-    // tomorrow or later, so any further answer that day (a missed card shown
-    // again in the same session) is practice: checked, but the schedule is left
-    // alone. The server decides this, never the client, so a student can't learn
-    // the right key from a practice attempt and then resubmit it for a grade.
-    //
-    // Response: { graded, correct, correctKey, definition, quality, reason, lapsed }.
-    static async answer(req: Request, res: Response): Promise<void> {
-        const secret = answerSecret();
-        if (!secret) {
-            res.status(503).send(NO_SECRET);
+        const quality = (req.body ?? {})['quality'];
+        if (typeof quality !== 'number' || !SELF_RATING_QUALITIES.has(quality)) {
+            res.status(400).send({ message: 'quality must be 5, 4, 2 or 0.' });
             return;
         }
-        const id = positiveInt(req.params['id']);
-        const card = id ? await prisma.card.findUnique({ where: { id } }) : null;
-        if (!card) {
-            res.status(404).send({ message: 'Card not found.' });
-            return;
-        }
-        const body = (req.body ?? {}) as Record<string, unknown>;
-        const nonce = typeof body['nonce'] === 'string' ? body['nonce'] : '';
-        if (!nonce) {
-            res.status(400).send({ message: 'nonce is required.' });
-            return;
-        }
-        const choice = typeof body['choice'] === 'string' ? body['choice'] : '';
-        const latency = Number(body['latencyMs'] ?? 0);
-        if (!Number.isFinite(latency)) {
-            res.status(400).send({ message: 'latencyMs must be a number.' });
-            return;
-        }
-        const latencyMs = Math.max(0, Math.round(latency));
         const userId = req.user!.id;
-
-        const correctKey = correctOptionKey(secret, userId, card.id, nonce);
-        const correct = sameKey(choice, correctKey);
-        const grade = gradeAnswer(correct, choice, latencyMs);
-        let { reason } = grade;
-
         const review = await prisma.cardReview.upsert({
             where: { userId_cardId: { userId, cardId: card.id } },
             update: {},
             create: { userId, cardId: card.id, easiness: 2.5, interval: 0, repetitions: 0 },
         });
-        const now = new Date();
-        const graded = review.nextReviewAt === null || review.nextReviewAt <= now;
-        if (graded) {
-            applySm2(review, grade.quality, now);
-            await prisma.cardReview.update({
-                where: { id: review.id },
-                data: {
-                    easiness: review.easiness,
-                    interval: review.interval,
-                    repetitions: review.repetitions,
-                    nextReviewAt: review.nextReviewAt,
-                },
-            });
-            reason += ` Next review in ${review.interval} day${review.interval === 1 ? '' : 's'}.`;
-        } else {
-            reason += ' Practice only: this card was already graded today.';
-        }
-
+        const lapsed = applySm2(review, quality, new Date());
+        await prisma.cardReview.update({
+            where: { id: review.id },
+            data: {
+                easiness: review.easiness,
+                interval: review.interval,
+                repetitions: review.repetitions,
+                nextReviewAt: review.nextReviewAt,
+            },
+        });
         await prisma.reviewLog.create({
             data: {
                 userId,
                 cardId: card.id,
-                result: grade.result,
-                chosenDefinition:
-                    grade.result === 'wrong' && typeof body['chosenDefinition'] === 'string'
-                        ? body['chosenDefinition'].slice(0, 2000)
-                        : '',
-                latencyMs,
-                quality: grade.quality,
-                graded,
+                result: 'self_rated',
+                latencyMs: 0,
+                quality,
+                graded: true,
                 intervalDays: review.interval,
                 easiness: review.easiness,
-                timeLimitMs: ANSWER_TIME_LIMIT_MS,
-                fastAnswerMs: FAST_ANSWER_MS,
+                timeLimitMs: 0,
+                fastAnswerMs: 0,
             },
         });
-
-        res.json({
-            graded,
-            correct,
-            correctKey,
-            definition: card.definition,
-            quality: grade.quality,
-            reason,
-            lapsed: grade.quality < 4,
-        });
+        res.json({ quality, lapsed, intervalDays: review.interval, nextReviewAt: review.nextReviewAt });
     }
 
     // POST /cards/from-sense/:senseId/add-to-review — add a dictionary sense's
     // card to the student's review, creating the card from the sense first if
     // there's none yet (text = head word, definition, partOfSpeech = POS name).
-    // The student has only just met the word, so it isn't graded now (the client
-    // shows a study card); the first quiz is due at the start of tomorrow.
+    // The first review is due at the start of tomorrow; the app also offers the
+    // card to rate right away (POST /cards/:id/review), which reschedules it.
     // Repeating it changes nothing. Response: the card plus `created` (whether it
     // was just added to this student's review).
     static async addSenseToReview(req: Request, res: Response): Promise<void> {
