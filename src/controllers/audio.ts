@@ -155,13 +155,13 @@ class AudioController {
     // text) for { stressWords ("accept, apology"), stressSource (dictionary |
     // reference), referenceStressWords? (the stress words checked against the
     // reference voice instead of the dictionary: "record"), stressWordsIpa? (display only: "accept: əkˈsept, apology:
-    // əˈpɒlədʒi", or an object { accept: "əkˈsept" }), stressWordsViet? (display
-    // only: the Vietnamese pronunciation code, syllables separated by hyphens,
-    // same forms: { apology: "ơ-pô-lơ-di" }) }. Nothing is saved.
+    // əˈpɒlədʒi", or an object { accept: "əkˈsept" }) }. The stress words'
+    // Vietnamese codes are the dictionary's (a sent stressWordsViet is
+    // ignored). Nothing is saved.
     // → VoiceAnalyzer's reply, with each word's spelled syllables (hyphenated)
     // and its IPA syllables (syllabified).
     public async analyze(req: Request, res: Response): Promise<void> {
-        const { stressWords, stressSource, stressWordsIpa, stressWordsViet, referenceStressWords } = (req.body ?? {}) as Record<string, unknown>;
+        const { stressWords, stressSource, stressWordsIpa, referenceStressWords } = (req.body ?? {}) as Record<string, unknown>;
         if (typeof stressWords !== 'string' || !stressWords.trim()) {
             res.status(400).send({ message: 'Type a stress word first.' });
             return;
@@ -169,11 +169,6 @@ class AudioController {
         const ipa = wordPairsText(stressWordsIpa);
         if (ipa === null) {
             res.status(400).send({ message: 'stressWordsIpa must be text or an object of word → IPA.' });
-            return;
-        }
-        const viet = wordPairsText(stressWordsViet);
-        if (viet === null) {
-            res.status(400).send({ message: 'stressWordsViet must be text or an object of word → Vietnamese code.' });
             return;
         }
         const audio = await findAudio(req, res);
@@ -189,7 +184,7 @@ class AudioController {
         try {
             const source = stressSource === 'reference' ? 'reference' : 'dictionary';
             const refWords = typeof referenceStressWords === 'string' ? referenceStressWords.trim() : '';
-            res.json(await analyzeReference(bytes, audio.text, stressWords.trim(), source, ipa, viet, refWords));
+            res.json(await analyzeReference(bytes, audio.text, stressWords.trim(), source, ipa, refWords));
         } catch (err: any) {
             if (err instanceof VoiceAnalyzerError) {
                 res.status(err.status).send({ message: err.message });

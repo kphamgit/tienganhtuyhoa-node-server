@@ -1,59 +1,32 @@
 import { Request, Response } from 'express';
 import { prisma } from '../prisma.js';
-import { SyncBusyError, syncDictionary, syncErrorMessage } from '../dictionarySync.js';
+import { entries as vietEntries, UNAVAILABLE, VietDictUnavailable } from '../vietDictionary.js';
 
 export default class DictionaryController {
-    // POST /dictionary/sync { dryRun?: boolean } — sync the dictionary from the
-    // Django database (DJANGO_DATABASE_URL); see src/dictionarySync.ts.
-    // Returns { tables: [{ table, new, changed, deleted }], applied }.
-    static async sync(req: Request, res: Response): Promise<void> {
-        const djangoUrl = process.env['DJANGO_DATABASE_URL'];
-        if (!djangoUrl) {
-            res.status(503).send({ message: "DJANGO_DATABASE_URL isn't set on the server." });
-            return;
-        }
-        const dryRun = req.body?.dryRun === true;
-        try {
-            res.json(await syncDictionary(prisma, djangoUrl, dryRun));
-        } catch (err) {
-            if (err instanceof SyncBusyError) {
-                res.status(409).send({ message: err.message });
-                return;
-            }
-            console.error('Dictionary sync failed:', err);
-            res.status(500).send({ message: `Sync failed; nothing was changed. ${syncErrorMessage(err)}` });
-        }
-    }
-
-    // GET /dictionary/entries?word=…&source=… — the entries for a word (exact
-    // match, ignoring case) with their parts of speech, senses (and examples)
-    // and idioms in order. From one source if `source` is given (e.g.
-    // "ho-ngoc-duc-stardict"), otherwise from every source.
-    // Each sense also says whether a review card exists for it (`cardId`, or
-    // null) and whether the signed-in user has that card in their review (`inReview`).
+    // GET /dictionary/entries?word=…&source=… — the entries for a word from one
+    // source (e.g. "ho-ngoc-duc-stardict"), from VietDictionary (it holds the
+    // dictionary; this server keeps no copy), with their parts of speech, senses
+    // (and examples) and idioms in order, in the field names the apps read
+    // (headWord, partOfSpeeches, ...); [] when there's none. Each sense also says
+    // whether a review card exists for it (`cardId`, or null) and whether the
+    // signed-in user has that card in their review (`inReview`).
+    // 503 when VietDictionary can't be reached.
     static async lookup(req: Request, res: Response): Promise<void> {
         const word = typeof req.query['word'] === 'string' ? req.query['word'].trim() : '';
-        if (!word) {
-            res.status(400).send({ message: 'word is required.' });
+        const source = typeof req.query['source'] === 'string' ? req.query['source'].trim() : '';
+        if (!word || !source) {
+            res.status(400).send({ message: 'word and source are required.' });
             return;
         }
-        const source = typeof req.query['source'] === 'string' && req.query['source'] ? req.query['source'] : undefined;
-        const entries = await prisma.dictEntry.findMany({
-            where: { headWord: { equals: word, mode: 'insensitive' }, ...(source && { source }) },
-            orderBy: [{ source: 'asc' }, { id: 'asc' }],
-            include: {
-                partOfSpeeches: {
-                    orderBy: { id: 'asc' },
-                    include: {
-                        senses: {
-                            orderBy: [{ senseNumber: 'asc' }, { id: 'asc' }],
-                            include: { examples: { orderBy: [{ exampleNumber: 'asc' }, { id: 'asc' }] } },
-                        },
-                        idioms: { orderBy: { id: 'asc' } },
-                    },
-                },
-            },
-        });
+        let entries;
+        try {
+            entries = (await vietEntries(word, source)).map(entryOf);
+        } catch (err) {
+            if (!(err instanceof VietDictUnavailable)) throw err;
+            console.error('❌ Dictionary lookup:', err.message);
+            res.status(503).send({ message: UNAVAILABLE });
+            return;
+        }
 
         const senseIds = entries.flatMap((e) => e.partOfSpeeches.flatMap((p) => p.senses.map((s) => s.id)));
         const cards = await prisma.card.findMany({
@@ -77,4 +50,64 @@ export default class DictionaryController {
             })),
         );
     }
+}
+
+// VietDictionary's entry (snake_case) in the fields this server answered with
+// when it kept a copy (Prisma's names). The entry's id is its parts of
+// speech's dict_entry_id (VietDictionary doesn't send it on the entry);
+// defTranslation is always null (VietDictionary doesn't send it; no sense has
+// one). Lists in order: senses by number, examples by number, else by id.
+type Raw = Record<string, unknown>;
+const list = (v: unknown): Raw[] => (Array.isArray(v) ? (v as Raw[]) : []);
+const num = (v: unknown): number => (typeof v === 'number' ? v : Number(v) || 0);
+const text = (v: unknown): string | null => (typeof v === 'string' ? v : null);
+const byNumber = (key: string) => (a: Raw, b: Raw) => num(a[key]) - num(b[key]) || num(a['id']) - num(b['id']);
+
+function entryOf(e: Raw) {
+    const poses = list(e['part_of_speeches']).sort((a, b) => num(a['id']) - num(b['id']));
+    return {
+        id: poses.length ? num(poses[0]!['dict_entry_id']) : null,
+        headWord: String(e['head_word'] ?? ''),
+        hyphenated: String(e['hyphenated'] ?? ''),
+        source: text(e['source']),
+        partOfSpeeches: poses.map((p) => ({
+            id: num(p['id']),
+            dictEntryId: num(p['dict_entry_id']),
+            name: String(p['name'] ?? ''),
+            pronCode: text(p['pron_code']),
+            amevarPron: text(p['amevar_pron']),
+            vietPronCode: text(p['viet_pron_code']),
+            vietPronCodeStandard: text(p['viet_pron_code_standard']),
+            vietPronRegionalVariant: String(p['viet_pron_regional_variant'] ?? ''),
+            frequency: text(p['frequency']),
+            grammar: text(p['grammar']),
+            videoUrl: text(p['video_url']),
+            audioBlob: String(p['audio_blob'] ?? ''),
+            senses: list(p['senses']).sort(byNumber('sense_number')).map((s) => ({
+                id: num(s['id']),
+                posId: num(s['pos_id']),
+                senseNumber: num(s['sense_number']),
+                definition: text(s['definition']),
+                defTranslation: null as string | null,
+                crossReference: text(s['cross_reference']),
+                grammar: text(s['grammar']),
+                relatedWords: text(s['related_words']),
+                examples: list(s['examples']).sort(byNumber('example_number')).map((x) => ({
+                    id: num(x['id']),
+                    senseId: num(x['sense_id']),
+                    exampleNumber: num(x['example_number']),
+                    difficultyLevel: num(x['difficulty_level']),
+                    sentence: text(x['sentence']),
+                    translation: text(x['translation']),
+                    grammarPoint: text(x['grammar_point']),
+                })),
+            })),
+            idioms: list(p['idioms']).sort((a, b) => num(a['id']) - num(b['id'])).map((i) => ({
+                id: num(i['id']),
+                posId: num(i['pos_id']),
+                phrase: text(i['phrase']),
+                translation: text(i['translation']),
+            })),
+        })),
+    };
 }

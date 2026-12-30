@@ -1,6 +1,7 @@
 import { Request, Response } from 'express';
 import { prisma } from '../prisma.js';
 import { applySm2, startOfReviewDay } from '../spacedRepetition.js';
+import { senseCard, UNAVAILABLE, VietDictUnavailable } from '../vietDictionary.js';
 
 // The vocabulary review (spaced repetition), self-assessed: the student sees a
 // due card's word and definition, then rates how well they recalled it (see
@@ -113,7 +114,8 @@ export default class CardController {
 
     // POST /cards/from-sense/:senseId/add-to-review — add a dictionary sense's
     // card to the student's review, creating the card from the sense first if
-    // there's none yet (text = head word, definition, partOfSpeech = POS name).
+    // there's none yet (text = head word, definition, partOfSpeech = POS name;
+    // read from VietDictionary, 503 when it can't be reached).
     // The first review is due at the start of tomorrow; the app also offers the
     // card to rate right away (POST /cards/:id/review), which reschedules it.
     // Repeating it changes nothing. Response: the card plus `created` (whether it
@@ -126,21 +128,22 @@ export default class CardController {
         }
         let card = await prisma.card.findFirst({ where: { senseId }, orderBy: { id: 'asc' } });
         if (!card) {
-            const sense = await prisma.sense.findUnique({
-                where: { id: senseId },
-                include: { pos: { include: { dictEntry: true } } },
-            });
+            // The sense is in VietDictionary (this server keeps no copy).
+            let sense;
+            try {
+                sense = await senseCard(senseId);
+            } catch (err) {
+                if (!(err instanceof VietDictUnavailable)) throw err;
+                console.error('❌ Reading the sense for a card:', err.message);
+                res.status(503).send({ message: UNAVAILABLE });
+                return;
+            }
             if (!sense) {
                 res.status(404).send({ message: 'Sense not found.' });
                 return;
             }
             card = await prisma.card.create({
-                data: {
-                    senseId,
-                    text: sense.pos.dictEntry.headWord,
-                    definition: sense.definition ?? '',
-                    partOfSpeech: sense.pos.name ?? '',
-                },
+                data: { senseId, text: sense.headWord, definition: sense.definition, partOfSpeech: sense.partOfSpeech },
             });
         }
         const userId = req.user!.id;

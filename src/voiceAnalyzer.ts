@@ -11,7 +11,8 @@
 //                                audio may be left out for a connected-speech-
 //                                only question (see connectedSpeechOnly)
 
-import { prisma } from './prisma.js';
+import { correctedHyphenations } from './vietDictionary.js';
+import { stressVietCodes, type VietSource } from './vietCodes.js';
 
 const BASE_URL = (process.env['VOICE_ANALYZER_URL'] || 'http://127.0.0.1:8001').replace(/\/+$/, '');
 const TIMEOUT_MS = 120_000;
@@ -39,7 +40,9 @@ export interface Syllabified {
     cmu_syllable_count: number | null;
     matches_cmu: boolean | null;
     viet: string | null; // the Vietnamese pronunciation code, e.g. "ơ-pô-lơ-di"
-    viet_source: 'client' | 'cmu' | null; // the one sent (stress_words_viet), else made from the CMU dictionary
+    // where the code sent (stress_words_viet) came from: the dictionary's saved
+    // code, else one VietDictionary made (see src/vietCodes.ts); null: no code
+    viet_source: VietSource | 'client' | null;
     viet_alternatives: string[]; // the generated alternatives (or just the one sent)
     viet_syllables: string[]; // one per syllable when viet_matches_ipa, else split at every hyphen
     viet_matches_ipa: boolean | null; // grouped one per syllable (null: no code or no syllables)
@@ -69,28 +72,28 @@ export interface ReferenceAnalysis {
 // What the analyzer measures in `audio` (an MP3) saying `sentence`, for the
 // given stress words ("accept, apology"). `stressWordsIpa` (optional, display
 // only): their IPA, "accept: əkˈsept, apology: əˈpɒlədʒi" or a JSON object as
-// text; each word's `syllabified` comes from it. `stressWordsViet` (optional,
-// display only): replaces the Vietnamese pronunciation code the analyzer makes
-// from the CMU dictionary, syllables separated by hyphens, in the same formats
-// ("apology: ơ-pô-lơ-di"). Nothing is saved.
+// text; each word's `syllabified` comes from it. Their Vietnamese
+// pronunciation codes (display only) come from the dictionary (see
+// src/vietCodes.ts). Nothing is saved.
 export async function analyzeReference(
     audio: Buffer,
     sentence: string,
     stressWords: string,
     stressSource: StressSource,
     stressWordsIpa = '',
-    stressWordsViet = '',
     referenceStressWords = '',
 ): Promise<ReferenceAnalysis> {
+    const viet = await stressVietCodes(sentence, stressWords);
     const form = new FormData();
     form.append('spoken_text', sentence);
     form.append('stress_words', stressWords);
     form.append('stress_source', stressSource);
     form.append('reference_stress_words', referenceStressWords);
     form.append('stress_words_ipa', stressWordsIpa);
-    form.append('stress_words_viet', stressWordsViet);
+    form.append('stress_words_viet', viet.text);
     form.append('reference_file', new Blob([new Uint8Array(audio)], { type: 'audio/mpeg' }), 'reference.mp3');
     const analysis = (await post('/api/analyze-reference', form, 'Analyzing the reference')) as ReferenceAnalysis;
+    setVietSources(analysis.words ?? [], viet.sources);
     await addHyphenation(analysis.words ?? []).catch((err) => console.error('❌ Spelling the syllables failed:', err));
     return analysis;
 }
@@ -114,7 +117,9 @@ export interface ScoringOptions {
     fall_match_ratio?: number;
     rise_match_ratio?: number;
     stress_words_ipa?: string; // display only (see analyzeReference)
-    stress_words_viet?: string; // display only (see analyzeReference)
+    // the Vietnamese codes teachers typed in older questions: no longer used
+    // (the dictionary's are sent, see src/vietCodes.ts)
+    stress_words_viet?: string;
 }
 
 // The words of a word-list option ("is, much" or "is much").
@@ -153,6 +158,7 @@ export async function evaluateRecording(
     recording: Buffer,
 ): Promise<Evaluation> {
     const o = options ?? {};
+    const viet = await stressVietCodes(sentence, o.stress_words);
     const form = new FormData();
     form.append('spoken_text', sentence);
     form.append('targeted_words', o.targeted_words ?? '');
@@ -165,12 +171,13 @@ export async function evaluateRecording(
     form.append('stress_source', o.stress_source === 'reference' ? 'reference' : 'dictionary');
     form.append('reference_stress_words', o.reference_stress_words ?? '');
     form.append('stress_words_ipa', o.stress_words_ipa ?? '');
-    form.append('stress_words_viet', o.stress_words_viet ?? '');
+    form.append('stress_words_viet', viet.text);
     if (reference) {
         form.append('reference_file', new Blob([new Uint8Array(reference)], { type: 'audio/mpeg' }), 'reference.mp3');
     }
     form.append('recorded_file', new Blob([new Uint8Array(recording)], { type: 'audio/wav' }), 'recording.wav');
     const evaluation = (await post('/api/evaluate', form, 'The voice assessment')) as Evaluation;
+    setVietSources(evaluation.word_stress_check?.words ?? [], viet.sources);
     await addHyphenation(evaluation.word_stress_check?.words ?? []).catch((err) =>
         console.error('❌ Spelling the syllables failed:', err),
     );
@@ -208,21 +215,21 @@ async function post(path: string, form: FormData, what: string): Promise<Record<
 }
 
 // Adds each stress word's syllables as spelled (["a", "pol", "o", "gy"], or
-// null) from the dictionary's hyphenation, as the Django app does: only a split with as
-// many parts as the analyzer found syllables; of two (noun / verb, e.g.
-// "pres-ent" / "pre-sent"), a 1st-syllable stress picks the closed one.
+// null) from VietDictionary's corrected hyphenation, as the Django app does
+// (one request for all of them): only a split with as many parts as the
+// analyzer found syllables; of two (noun / verb, e.g. "pres-ent" / "pre-sent"),
+// a 1st-syllable stress picks the closed one. Throws VietDictUnavailable (the
+// callers log it and go on: every word's hyphenated stays null).
 async function addHyphenation(words: StressWord[]): Promise<void> {
+    const keyOf = (w: StressWord) => String(w.word ?? '').replace(/[^A-Za-z']/g, '').toLowerCase();
+    for (const w of words) w.hyphenated = null;
+    const hyphenations = await correctedHyphenations(words.map(keyOf));
     for (const w of words) {
         const pattern = (w.expected_pattern || w.reference_pattern || w.recorded_pattern || '').split(/\s+/).filter(Boolean);
         const count = w.syllable_count || pattern.length;
-        const word = String(w.word ?? '').replace(/[^A-Za-z']/g, '').toLowerCase();
-        w.hyphenated = null;
+        const word = keyOf(w);
         if (count < 2 || !word) continue;
-        const entries = await prisma.dictEntry.findMany({
-            where: { headWord: { equals: word, mode: 'insensitive' }, hyphenated: { not: '' } },
-            select: { hyphenated: true },
-        });
-        const variants = [...new Set(entries.flatMap((e) => e.hyphenated.split(' / ').map((v) => v.trim().toLowerCase())))];
+        const variants = (hyphenations.get(word) ?? '').split(' / ').map((v) => v.trim().toLowerCase()).filter(Boolean);
         let fitting = variants.map((v) => v.split('-')).filter((parts) => parts.length === count && parts.every(Boolean));
         const stressed = w.expected_stressed_syllable ?? w.reference_stressed_syllable;
         if (fitting.length > 1 && stressed != null) {
@@ -234,20 +241,11 @@ async function addHyphenation(words: StressWord[]): Promise<void> {
     }
 }
 
-// The analyzer's Vietnamese pronunciation codes for the words of `text`, made
-// from the CMU dictionary (GET /api/viet-codes): { word in lower case: code or
-// null }. Display only: {} when the analyzer can't be reached.
-export async function generatedVietCodes(text: string): Promise<Record<string, string | null>> {
-    const key = process.env['VOICE_ANALYZER_API_KEY'];
-    try {
-        const res = await fetch(`${BASE_URL}/api/viet-codes?text=${encodeURIComponent(text.slice(0, 1000))}`, {
-            headers: key ? { 'X-API-Key': key } : {},
-            signal: AbortSignal.timeout(15_000),
-        });
-        const data = (await res.json().catch(() => null)) as { codes?: Record<string, string | null> } | null;
-        return res.ok && data?.codes && typeof data.codes === 'object' ? data.codes : {};
-    } catch (err) {
-        console.error('❌ Vietnamese codes from VoiceAnalyzer failed:', err);
-        return {};
+// Each stress word's viet_source in an analyzer reply: where the code sent
+// came from (VoiceAnalyzer only knows it was sent one: "client").
+function setVietSources(words: StressWord[], sources: Record<string, VietSource>): void {
+    for (const w of words) {
+        const key = String(w.word ?? '').replace(/[^A-Za-z']/g, '').toLowerCase().replace(/^'+|'+$/g, '');
+        if (w.syllabified?.viet && sources[key]) w.syllabified.viet_source = sources[key];
     }
 }
